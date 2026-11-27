@@ -5,6 +5,7 @@
 import io
 import logging
 import shutil
+import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -32,7 +33,7 @@ def ensure_spider2_lite(base_dir: Path | str | None = None) -> Path:
         logger.info("Spider 2.0-Lite databases already present at %s", sqlite_dir)
         return sqlite_dir
 
-    sqlite_dir.mkdir(parents=True, exist_ok=True)
+    base_dir.mkdir(parents=True, exist_ok=True)
     logger.info("Downloading Spider 2.0-Lite databases from Google Drive...")
 
     req = urllib.request.Request(_GDRIVE_URL, headers={"User-Agent": "Mozilla/5.0"})
@@ -47,14 +48,24 @@ def ensure_spider2_lite(base_dir: Path | str | None = None) -> Path:
             f"Try downloading manually from: https://drive.google.com/file/d/{_GDRIVE_FILE_ID}"
         ) from e
 
-    with zf:
-        sqlite_entries = [n for n in zf.namelist() if n.endswith(".sqlite")]
-        if not sqlite_entries:
-            raise RuntimeError("No .sqlite files found in downloaded archive")
-        for entry in sqlite_entries:
-            db_name = Path(entry).name
-            (sqlite_dir / db_name).write_bytes(zf.read(entry))
-            logger.info("Extracted %s", db_name)
+    # Extract next to the final directory and rename it into place, so an interrupted extraction never leaves
+    # a partial sqlite/ that the check above would accept as complete.
+    staging_dir = Path(tempfile.mkdtemp(prefix=".sqlite-", dir=base_dir))
+    try:
+        with zf:
+            sqlite_entries = [n for n in zf.namelist() if n.endswith(".sqlite")]
+            if not sqlite_entries:
+                raise RuntimeError("No .sqlite files found in downloaded archive")
+            for entry in sqlite_entries:
+                db_name = Path(entry).name
+                (staging_dir / db_name).write_bytes(zf.read(entry))
+                logger.info("Extracted %s", db_name)
+        if sqlite_dir.exists():
+            shutil.rmtree(sqlite_dir)
+        staging_dir.rename(sqlite_dir)
+    except BaseException:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
 
     logger.info("Spider 2.0-Lite: extracted %d databases to %s", len(sqlite_entries), sqlite_dir)
     return sqlite_dir

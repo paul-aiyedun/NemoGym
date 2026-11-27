@@ -91,6 +91,7 @@ class Spider2LiteResourcesServerConfig(BaseResourcesServerConfig):
     bigquery_project: Optional[str] = None
     bigquery_execution_timeout_s: float = 120.0
     bigquery_max_concurrency: int = 8
+    bigquery_maximum_bytes_billed: Optional[int] = None
 
 
 class Spider2LiteVerifyRequest(BaseVerifyRequest):
@@ -131,7 +132,7 @@ class Spider2LiteResourcesServer(SimpleResourcesServer):
     def model_post_init(self, context: Any) -> None:
         super().model_post_init(context)
         self._sqlite_dir: Optional[Path] = None
-        self._sqlite_lock = threading.Lock()
+        self._sqlite_lock = asyncio.Lock()
         self._semaphore = asyncio.Semaphore(self.config.sqlite_max_concurrency)
         # Dedicated pool, as large as the semaphore, so an admitted query never waits behind other server work.
         self._sql_executor = ThreadPoolExecutor(
@@ -148,16 +149,19 @@ class Spider2LiteResourcesServer(SimpleResourcesServer):
             p = Path(__file__).parent.parent.parent / p
         return p
 
-    def _db_path(self, db_id: str) -> Path:
-        return self._ensure_sqlite_dir() / f"{db_id}.sqlite"
+    async def _db_path(self, db_id: str) -> Path:
+        return await self._ensure_sqlite_dir() / f"{db_id}.sqlite"
 
-    def _ensure_sqlite_dir(self) -> Path:
-        """Download and extract the Spider 2.0-Lite SQLite databases on first use."""
+    async def _ensure_sqlite_dir(self) -> Path:
+        """Download and extract the Spider 2.0-Lite SQLite databases on first use.
+
+        The download runs in a worker thread so the event loop keeps serving other requests meanwhile.
+        """
         if self._sqlite_dir is not None:
             return self._sqlite_dir
-        with self._sqlite_lock:
+        async with self._sqlite_lock:
             if self._sqlite_dir is None:
-                self._sqlite_dir = ensure_spider2_lite(self._resolve_spider2_dir())
+                self._sqlite_dir = await asyncio.to_thread(ensure_spider2_lite, self._resolve_spider2_dir())
         return self._sqlite_dir
 
     def _resolve_credentials_path(self) -> Path:
@@ -277,7 +281,7 @@ class Spider2LiteResourcesServer(SimpleResourcesServer):
             reward = 1.0 if execution_match else 0.0
             return _response(extracted_sql=extracted_sql, failure_reason=failure_reason)
 
-        db_path = self._db_path(body.db_id)
+        db_path = await self._db_path(body.db_id)
 
         if body.gold_sql:
             match, _gold, _pred, err = await execute_and_compare(
@@ -340,6 +344,7 @@ class Spider2LiteResourcesServer(SimpleResourcesServer):
             extracted_sql,
             self._bigquery_semaphore,
             timeout_s=self.config.bigquery_execution_timeout_s,
+            maximum_bytes_billed=self.config.bigquery_maximum_bytes_billed,
         )
         if pred_rows is None:
             return False, FailureCode.EXECUTION_ERROR

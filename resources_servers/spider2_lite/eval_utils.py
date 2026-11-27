@@ -238,15 +238,45 @@ async def execute_and_compare(
     return match, gold_rows, pred_rows, None
 
 
-def execute_bigquery(client: Any, sql: str, timeout_s: float = 120.0) -> Optional[ResultSet]:
-    """Execute SQL on BigQuery and return rows as tuples, or None on any error."""
+def execute_bigquery(
+    client: Any,
+    sql: str,
+    timeout_s: float = 120.0,
+    maximum_bytes_billed: Optional[int] = None,
+) -> Optional[ResultSet]:
+    """Execute SQL on BigQuery and return rows as tuples, or None on any error.
+
+    ``timeout_s`` is enforced on both sides: the job's ``job_timeout_ms`` makes BigQuery stop the job itself,
+    and a wait that times out here cancels the job. Timing out the wait alone would leave the job running (and
+    billing) remotely. ``maximum_bytes_billed``, when set, makes BigQuery fail any query that would bill more.
+    """
+    from google.cloud import bigquery
+
+    job_config = bigquery.QueryJobConfig(job_timeout_ms=int(timeout_s * 1000))
+    # Passing None to QueryJobConfig sends the string "None"; leave the field unset instead.
+    if maximum_bytes_billed is not None:
+        job_config.maximum_bytes_billed = maximum_bytes_billed
+    job = None
     try:
-        job = client.query(sql)
+        job = client.query(sql, job_config=job_config)
         rows = job.result(timeout=timeout_s)
         return [tuple(row.values()) for row in rows]
+    except TimeoutError:
+        logger.warning("BigQuery query exceeded %ss, cancelling job", timeout_s)
+        _cancel_bigquery_job(job)
+        return None
     except Exception as exc:
         logger.warning("BigQuery query failed: %s", exc)
         return None
+
+
+def _cancel_bigquery_job(job: Any) -> None:
+    if job is None:
+        return
+    try:
+        job.cancel()
+    except Exception as exc:
+        logger.warning("Could not cancel BigQuery job %s: %s", getattr(job, "job_id", "?"), exc)
 
 
 async def execute_bigquery_async(
@@ -254,7 +284,8 @@ async def execute_bigquery_async(
     sql: str,
     semaphore: asyncio.Semaphore,
     timeout_s: float = 120.0,
+    maximum_bytes_billed: Optional[int] = None,
 ) -> Optional[ResultSet]:
     """Run execute_bigquery in a worker thread, bounded by ``semaphore``."""
     async with semaphore:
-        return await asyncio.to_thread(execute_bigquery, client, sql, timeout_s)
+        return await asyncio.to_thread(execute_bigquery, client, sql, timeout_s, maximum_bytes_billed)

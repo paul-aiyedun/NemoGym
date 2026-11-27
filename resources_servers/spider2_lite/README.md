@@ -122,8 +122,9 @@ Committed smoke sets, 5 rows each:
 | `sqlite_execution_timeout_s`   | `30.0`                                                  | Per-query SQLite timeout in seconds                                                                                                  |
 | `bigquery_credentials_path`    | `~/.config/gcloud/application_default_credentials.json` | ADC JSON for the BigQuery client. Read only when a row sets `engine: bigquery`                                                       |
 | `bigquery_project`             | `null`                                                  | Billing project override in `configs/spider2_lite.yaml`. When `null`, the server reads `quota_project_id` from the credentials file. |
-| `bigquery_execution_timeout_s` | `120.0`                                                 | Per query BigQuery timeout in seconds                                                                                                |
+| `bigquery_execution_timeout_s` | `120.0`                                                 | Per query BigQuery timeout in seconds. Also set as the job's timeout, so BigQuery stops the job itself; a timed-out job is cancelled |
 | `bigquery_max_concurrency`     | `8`                                                     | Max concurrent BigQuery query jobs                                                                                                   |
+| `bigquery_maximum_bytes_billed` | `null`                                                 | Per query cap on bytes billed. A query that would bill more fails and scores 0. `null` means no cap                                 |
 
 
 

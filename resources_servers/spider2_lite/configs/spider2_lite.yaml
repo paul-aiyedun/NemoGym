@@ -15,6 +15,7 @@ spider2_lite_resources_server:
       bigquery_project: null
       bigquery_execution_timeout_s: 120.0
       bigquery_max_concurrency: 8
+      bigquery_maximum_bytes_billed: null
       domain: coding
       verified: false
       description: Text-to-SQL with execution-based evaluation on Spider 2.0-Lite. Binary reward based on result-set equivalence. Supports SQLite and BigQuery engines.

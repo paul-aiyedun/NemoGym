@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+import concurrent.futures
 import datetime
 import io
 import json
@@ -493,6 +494,32 @@ class TestSetupSpider2:
         assert (result / "IPL.sqlite").exists()
         assert (result / "Pagila.sqlite").exists()
 
+    def test_ensure_replaces_an_empty_sqlite_dir(self, tmp_path):
+        from resources_servers.spider2_lite.setup_spider2 import ensure_spider2_lite
+
+        (tmp_path / "sqlite").mkdir()
+        with patch(
+            "resources_servers.spider2_lite.setup_spider2.urllib.request.urlopen",
+            return_value=_mock_download({"IPL.sqlite": b"fake-db"}),
+        ):
+            result = ensure_spider2_lite(tmp_path)
+
+        assert sorted(p.name for p in result.iterdir()) == ["IPL.sqlite"]
+
+    def test_interrupted_extraction_leaves_no_partial_databases(self, tmp_path):
+        from resources_servers.spider2_lite.setup_spider2 import ensure_spider2_lite
+
+        download = _mock_download({"IPL.sqlite": b"fake-db", "Pagila.sqlite": b"fake-db2"})
+        with (
+            patch("resources_servers.spider2_lite.setup_spider2.urllib.request.urlopen", return_value=download),
+            patch.object(zipfile.ZipFile, "read", side_effect=[b"fake-db", OSError("disk full")]),
+            pytest.raises(OSError),
+        ):
+            ensure_spider2_lite(tmp_path)
+
+        # Neither a partial sqlite/ nor the staging directory is left, so the next call downloads again.
+        assert list(tmp_path.iterdir()) == []
+
 
 # ---------------------------------------------------------------------------
 # TestCoerceBigQueryTypes
@@ -537,6 +564,33 @@ class TestBigQueryExecution:
     def test_execute_bigquery_returns_none_on_error(self, exc_kwarg, exc):
         client = _FakeBigQueryClient(**{exc_kwarg: exc})
         assert execute_bigquery(client, "SELECT 1") is None
+
+    def test_execute_bigquery_sets_job_timeout_and_byte_cap(self):
+        client = _FakeBigQueryClient(rows=[])
+        execute_bigquery(client, "SELECT 1", timeout_s=5.0, maximum_bytes_billed=1000)
+        job_config = client.job_configs[0]
+        assert int(job_config.job_timeout_ms) == 5000
+        assert job_config.maximum_bytes_billed == 1000
+
+    def test_execute_bigquery_has_no_byte_cap_by_default(self):
+        client = _FakeBigQueryClient(rows=[])
+        execute_bigquery(client, "SELECT 1")
+        assert client.job_configs[0].maximum_bytes_billed is None
+
+    def test_execute_bigquery_cancels_job_on_timeout(self):
+        client = _FakeBigQueryClient(result_exc=concurrent.futures.TimeoutError())
+        assert execute_bigquery(client, "SELECT 1", timeout_s=0.1) is None
+        assert client.jobs[0].cancelled
+
+    def test_execute_bigquery_does_not_cancel_a_failed_job(self):
+        client = _FakeBigQueryClient(result_exc=RuntimeError("syntax error"))
+        assert execute_bigquery(client, "SELECT 1") is None
+        assert not client.jobs[0].cancelled
+
+    def test_execute_bigquery_survives_a_failed_cancel(self):
+        client = _FakeBigQueryClient(result_exc=concurrent.futures.TimeoutError())
+        with patch.object(_FakeJob, "cancel", side_effect=RuntimeError("cancel failed")):
+            assert execute_bigquery(client, "SELECT 1", timeout_s=0.1) is None
 
     def test_execute_bigquery_async_returns_rows(self):
         client = _FakeBigQueryClient(rows=[("x",)])
@@ -636,11 +690,54 @@ class TestSpider2LiteServerBigQuery:
         assert result.engine == "bigquery"
         assert result.reward == 1.0
 
+    async def test_bigquery_job_gets_the_configured_timeout_and_byte_cap(self, server):
+        fake = _FakeBigQueryClient(rows=[("alpha",)])
+        self._make_bq_server(server, fake)
+        server.config.bigquery_execution_timeout_s = 7.0
+        server.config.bigquery_maximum_bytes_billed = 123
+        await server.verify(_make_bq_request("```sql\nSELECT 1;\n```", gold_result=[[["alpha"]]]))
+        assert int(fake.job_configs[0].job_timeout_ms) == 7000
+        assert fake.job_configs[0].maximum_bytes_billed == 123
+
     def _make_bq_server(self, server, fake_client):
         """Rebind the server's BigQuery client to the provided fake."""
         server._bigquery_client = fake_client
         server._bigquery_init_error = None
         return server
+
+
+# ---------------------------------------------------------------------------
+# TestSqliteDownload (first-use download in the server)
+# ---------------------------------------------------------------------------
+
+
+class TestSqliteDownload:
+    async def test_first_download_does_not_block_the_event_loop(self, server):
+        started, release = threading.Event(), threading.Event()
+        sqlite_dir = server._resolve_spider2_dir() / "sqlite"
+
+        def slow_ensure(_base_dir):
+            started.set()
+            release.wait(2)
+            return sqlite_dir
+
+        with patch("resources_servers.spider2_lite.app.ensure_spider2_lite", side_effect=slow_ensure):
+            task = asyncio.create_task(server.verify(_make_verify_request("```sql\nSELECT 1;\n```")))
+            assert await asyncio.to_thread(started.wait, 2)
+            # Reaching here while the download is still running means the loop kept serving other work.
+            assert not task.done()
+            release.set()
+            result = await task
+        assert result.reward == 1.0
+
+    async def test_concurrent_first_requests_download_once(self, server):
+        sqlite_dir = server._resolve_spider2_dir() / "sqlite"
+        with patch("resources_servers.spider2_lite.app.ensure_spider2_lite", return_value=sqlite_dir) as mock_ensure:
+            results = await asyncio.gather(
+                *(server.verify(_make_verify_request("```sql\nSELECT 1;\n```")) for _ in range(4))
+            )
+        mock_ensure.assert_called_once()
+        assert [r.reward for r in results] == [1.0] * 4
 
 
 # ---------------------------------------------------------------------------
@@ -799,6 +896,14 @@ def _make_zip_bytes(files: dict[str, bytes]) -> bytes:
     return buf.getvalue()
 
 
+def _mock_download(files: dict[str, bytes]) -> MagicMock:
+    resp = MagicMock()
+    resp.read.return_value = _make_zip_bytes(files)
+    resp.__enter__ = lambda s: s
+    resp.__exit__ = MagicMock(return_value=False)
+    return resp
+
+
 def _write_adc(tmp_path: Path, project: str | None = "canary-project") -> Path:
     info = {"type": "authorized_user", "client_id": "x", "client_secret": "y", "refresh_token": "z"}
     if project is not None:
@@ -814,12 +919,17 @@ class _FakeBigQueryClient:
         self._result_exc = result_exc
         self._query_exc = query_exc
         self.queries = []
+        self.job_configs = []
+        self.jobs = []
 
-    def query(self, sql):
+    def query(self, sql, job_config=None):
         self.queries.append(sql)
+        self.job_configs.append(job_config)
         if self._query_exc is not None:
             raise self._query_exc
-        return _FakeJob(rows=self._rows, result_exc=self._result_exc)
+        job = _FakeJob(rows=self._rows, result_exc=self._result_exc)
+        self.jobs.append(job)
+        return job
 
 
 class _FakeJob:
@@ -827,6 +937,11 @@ class _FakeJob:
         self._rows = rows or []
         self._result_exc = result_exc
         self._query_exc = query_exc
+        self.cancelled = False
+
+    def cancel(self):
+        self.cancelled = True
+        return True
 
     def result(self, timeout=None):
         if self._result_exc is not None:
